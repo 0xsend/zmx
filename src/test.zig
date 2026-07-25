@@ -5,4 +5,5 @@ comptime {
     _ = @import("ipc.zig");
     _ = @import("label.zig");
     _ = @import("posix.zig");
+    _ = @import("watch_test.zig");
 }

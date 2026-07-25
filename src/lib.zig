@@ -10,6 +10,9 @@ pub const attach = main.attach;
 pub const run = main.run;
 pub const ignoreSigpipe = main.ignoreSigpipe;
 
+pub const DaemonLoopFn = main.DaemonLoopFn;
+pub const LogReInitFn = main.LogReInitFn;
+
 pub const socket = socket_mod;
 pub const ipc = ipc_mod;
 pub const util = util_mod;

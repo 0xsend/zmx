@@ -38,6 +38,15 @@ var sig_pipe: [2]posix.fd_t = .{ -1, -1 };
 // https://github.com/ziglang/zig/blob/738d2be9d6b6ef3ff3559130c05159ef53336224/lib/std/posix.zig#L3505
 const O_NONBLOCK: usize = 1 << @bitOffsetOf(posix.O, "NONBLOCK");
 
+/// Callback supplied by embedders to run the daemon event loop. Upstream zmx
+/// passes daemonLoop; sox passes soxDaemonLoop so the library module does not
+/// statically depend on ghostty-vt.
+pub const DaemonLoopFn = *const fn (*Daemon, i32, i32) anyerror!void;
+
+/// Optional hook called after the daemon fork re-initializes logging.
+/// Embedders use this to wire their own log system into the child.
+pub const LogReInitFn = *const fn (std.mem.Allocator, []const u8, []const u8) anyerror!void;
+
 const SessionMatch = struct {
     name: []const u8,
     is_prefix: bool,
@@ -231,7 +240,7 @@ pub fn main(init: std.process.Init) !void {
             error.OutOfMemory => return err,
         };
         std.log.info("socket path={s}", .{daemon.socket_path});
-        return attach(&daemon);
+        return attach(&daemon, daemonLoop, null);
     } else if (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "r")) {
         const session_name = args.next() orelse "";
         if (std.mem.eql(u8, session_name, "--help") or std.mem.eql(u8, session_name, "-h")) {
@@ -277,7 +286,7 @@ pub fn main(init: std.process.Init) !void {
             error.OutOfMemory => return err,
         };
         std.log.info("socket path={s}", .{daemon.socket_path});
-        return run(&daemon, detached, cmd_args_raw.items);
+        return run(&daemon, detached, cmd_args_raw.items, daemonLoop, null);
     } else if (std.mem.eql(u8, cmd, "send") or std.mem.eql(u8, cmd, "s")) {
         const session_name = args.next() orelse "";
         if (std.mem.eql(u8, session_name, "--help") or std.mem.eql(u8, session_name, "-h")) {
@@ -885,7 +894,11 @@ pub const Daemon = struct {
 
     /// ensureSession "upserts" a session by checking if the unix socket exists already.
     /// If not it creates one and spawns the daemon.
-    pub fn ensureSession(self: *Daemon) !EnsureSessionResult {
+    pub fn ensureSession(
+        self: *Daemon,
+        loop_fn: DaemonLoopFn,
+        log_reinit_fn: ?LogReInitFn,
+    ) !EnsureSessionResult {
         std.log.info("ensure session session={s}", .{self.session_name});
         var dir = try std.Io.Dir.openDirAbsolute(self.io, self.cfg.socket_dir, .{});
         defer dir.close(self.io);
@@ -987,7 +1000,11 @@ pub const Daemon = struct {
                 );
                 defer self.alloc.free(session_log_path);
                 const log_mode = std.Io.File.Permissions.fromMode(self.cfg.log_mode);
-                try log_system.init(self.alloc, self.io, session_log_path, log_mode);
+                if (log_reinit_fn) |reinit| {
+                    try reinit(self.alloc, session_log_path, session_log_name);
+                } else {
+                    try log_system.init(self.alloc, self.io, session_log_path, log_mode);
+                }
 
                 // If spawnPty fails, clean up here. Once it succeeds,
                 // the inner block's defer takes ownership of cleanup to
@@ -1014,7 +1031,7 @@ pub const Daemon = struct {
                     _ = lib_posix.waitpid(self.pid, 0);
                 }
 
-                try daemonLoop(self, server_sock_fd, pty_fd);
+                try loop_fn(self, server_sock_fd, pty_fd);
                 std.log.info("daemon loop shutdown", .{});
                 return .{ .created = true, .is_daemon = true };
             }
@@ -2291,13 +2308,17 @@ fn switchSesh(daemon: *Daemon, current_sesh: []const u8) !void {
     };
 }
 
-pub fn attach(daemon: *Daemon) !void {
+pub fn attach(
+    daemon: *Daemon,
+    loop_fn: DaemonLoopFn,
+    log_reinit_fn: ?LogReInitFn,
+) !void {
     const sesh = socket.getSeshNameFromEnv();
     if (sesh.len > 0) {
         return switchSesh(daemon, sesh);
     }
 
-    const result = try daemon.ensureSession();
+    const result = try daemon.ensureSession(loop_fn, log_reinit_fn);
     if (result.is_daemon) return;
 
     const client_sock = try socket.sessionConnect(daemon.socket_path);
@@ -2383,7 +2404,7 @@ pub fn attach(daemon: *Daemon) !void {
                     .created_at = @intCast(std.Io.Timestamp.now(daemon.io, .real).nanoseconds),
                     .leader_client_fd = null,
                 };
-                return attach(&target_daemon);
+                return attach(&target_daemon, loop_fn, log_reinit_fn);
             }
         },
     }
@@ -2392,7 +2413,7 @@ pub fn attach(daemon: *Daemon) !void {
 fn writeFile(daemon: *Daemon, file_path: []const u8) !void {
     var buf: [4096]u8 = undefined;
     var w = std.Io.File.stdout().writer(daemon.io, &buf);
-    const sesh_result = try daemon.ensureSession();
+    const sesh_result = try daemon.ensureSession(daemonLoop, null);
     if (sesh_result.is_daemon) return;
 
     if (sesh_result.created) {
@@ -2540,7 +2561,13 @@ fn send(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []const u
     };
 }
 
-pub fn run(daemon: *Daemon, detached: bool, command_args: [][]const u8) !void {
+pub fn run(
+    daemon: *Daemon,
+    detached: bool,
+    command_args: [][]const u8,
+    loop_fn: DaemonLoopFn,
+    log_reinit_fn: ?LogReInitFn,
+) !void {
     const alloc = daemon.alloc;
     var buf: [4096]u8 = undefined;
     var w = std.Io.File.stdout().writer(daemon.io, &buf);
@@ -2549,7 +2576,7 @@ pub fn run(daemon: *Daemon, detached: bool, command_args: [][]const u8) !void {
     var allocated_cmd: ?[]u8 = null;
     defer if (allocated_cmd) |cmd| alloc.free(cmd);
 
-    const result = try daemon.ensureSession();
+    const result = try daemon.ensureSession(loop_fn, log_reinit_fn);
     if (result.is_daemon) return;
 
     if (result.created) {

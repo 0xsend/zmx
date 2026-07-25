@@ -23,6 +23,16 @@ pub fn build(b: *std.Build) void {
     const ghostty_ver = build_zig_zon.dependencies.ghostty.hash;
     options.addOption([]const u8, "ghostty_version", ghostty_ver);
 
+    // Library module exposed to package consumers. It intentionally has
+    // neither build_options nor ghostty-vt so embedders can link the zmx
+    // session surface without pulling in terminal-emulator dependencies.
+    const zmx_mod = b.addModule("zmx", .{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -66,6 +76,17 @@ pub fn build(b: *std.Build) void {
     // Test
     {
         const test_step = b.step("test", "Run unit tests");
+
+        // Dependency-free oracle: if src/lib.zig ever reaches ghostty-vt,
+        // this target fails to compile.
+        const lib_tests = b.addTest(.{
+            .root_module = zmx_mod,
+            .use_llvm = true,
+            .use_lld = !is_macos,
+        });
+        const run_lib_tests = b.addRunArtifact(lib_tests);
+        test_step.dependOn(&run_lib_tests.step);
+
         const test_module = b.addModule("test", .{
             .root_source_file = b.path("src/test.zig"),
             .target = target,

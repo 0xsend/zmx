@@ -534,8 +534,8 @@ const Cfg = struct {
     socket_dir: []const u8,
     log_dir: []const u8,
     max_scrollback: usize = 10_000_000,
-    dir_mode: u32 = 0o750,
-    log_mode: u32 = 0o640,
+    dir_mode: std.posix.mode_t = 0o750,
+    log_mode: std.posix.mode_t = 0o640,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io) !Cfg {
         const socket_dir = try socketDir(alloc);
@@ -544,12 +544,12 @@ const Cfg = struct {
         errdefer alloc.free(log_dir);
 
         const dir_mode = if (lib_posix.getenv("ZMX_DIR_MODE")) |m|
-            std.fmt.parseInt(u32, m, 8) catch 0o750
+            std.fmt.parseInt(std.posix.mode_t, m, 8) catch 0o750
         else
             0o750;
 
         const log_mode = if (lib_posix.getenv("ZMX_LOG_MODE")) |m|
-            std.fmt.parseInt(u32, m, 8) catch 0o640
+            std.fmt.parseInt(std.posix.mode_t, m, 8) catch 0o640
         else
             0o640;
 
@@ -602,9 +602,9 @@ const Cfg = struct {
     }
 
     pub fn mkdir(self: *Cfg, io: std.Io) !void {
-        const sock_perms = std.Io.Dir.Permissions.fromMode(@intCast(self.dir_mode));
+        const sock_perms = std.Io.Dir.Permissions.fromMode(self.dir_mode);
         try mkdirAll(io, self.socket_dir, sock_perms);
-        const log_perms = std.Io.Dir.Permissions.fromMode(@intCast(self.dir_mode));
+        const log_perms = std.Io.Dir.Permissions.fromMode(self.dir_mode);
         try mkdirAll(io, self.log_dir, log_perms);
     }
 
@@ -635,8 +635,8 @@ test "Cfg.init uses default modes when env vars are not set" {
     var cfg = try Cfg.init(alloc, std.testing.io);
     defer cfg.deinit(alloc);
 
-    try std.testing.expectEqual(@as(u32, 0o750), cfg.dir_mode);
-    try std.testing.expectEqual(@as(u32, 0o640), cfg.log_mode);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o750), cfg.dir_mode);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o640), cfg.log_mode);
 }
 
 test "Cfg.init uses custom modes from env vars" {
@@ -653,8 +653,8 @@ test "Cfg.init uses custom modes from env vars" {
     var cfg = try Cfg.init(alloc, std.testing.io);
     defer cfg.deinit(alloc);
 
-    try std.testing.expectEqual(@as(u32, 0o770), cfg.dir_mode);
-    try std.testing.expectEqual(@as(u32, 0o660), cfg.log_mode);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o770), cfg.dir_mode);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o660), cfg.log_mode);
 }
 
 /// Daemon is responsible for managing a zmx session.
@@ -3150,7 +3150,7 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
     }
 }
 
-fn wakeSignalPipe(_: std.os.linux.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
+fn wakeSignalPipe(_: posix.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     const saved = std.c._errno().*;
     _ = std.c.write(sig_pipe[1], "x", 1);
     std.c._errno().* = saved;

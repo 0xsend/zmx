@@ -47,6 +47,11 @@ pub const DaemonLoopFn = *const fn (*Daemon, i32, i32) anyerror!void;
 /// Embedders use this to wire their own log system into the child.
 pub const LogReInitFn = *const fn (std.mem.Allocator, []const u8, []const u8) anyerror!void;
 
+const LogReInitArguments = struct {
+    log_dir: []const u8,
+    session_name: []const u8,
+};
+
 const SessionMatch = struct {
     name: []const u8,
     is_prefix: bool,
@@ -705,6 +710,16 @@ pub const Daemon = struct {
         is_daemon: bool,
     };
 
+    fn logReInitArguments(
+        log_dir: []const u8,
+        session_name: []const u8,
+    ) LogReInitArguments {
+        return .{
+            .log_dir = log_dir,
+            .session_name = session_name,
+        };
+    }
+
     pub fn deinit(self: *Daemon) void {
         self.clients.deinit(self.alloc);
         var it = self.labels.iterator();
@@ -1001,7 +1016,11 @@ pub const Daemon = struct {
                 defer self.alloc.free(session_log_path);
                 const log_mode = std.Io.File.Permissions.fromMode(self.cfg.log_mode);
                 if (log_reinit_fn) |reinit| {
-                    try reinit(self.alloc, session_log_path, session_log_name);
+                    const args = logReInitArguments(
+                        self.cfg.log_dir,
+                        self.session_name,
+                    );
+                    try reinit(self.alloc, args.log_dir, args.session_name);
                 } else {
                     try log_system.init(self.alloc, self.io, session_log_path, log_mode);
                 }
@@ -1433,6 +1452,19 @@ test "send queues PTY input without changing leader" {
 
     try std.testing.expectEqual(@as(?i32, 42), daemon.leader_client_fd);
     try std.testing.expectEqualStrings("hello", daemon.pty_write_buf.items);
+}
+
+test "log re-init hook receives the configured directory and bare session name" {
+    const args = Daemon.logReInitArguments(
+        "/var/log/zmx",
+        "build-shell",
+    );
+
+    try std.testing.expectEqualStrings("/var/log/zmx", args.log_dir);
+    try std.testing.expect(std.mem.indexOf(u8, args.log_dir, "build-shell") == null);
+    try std.testing.expect(!std.mem.endsWith(u8, args.log_dir, ".log"));
+    try std.testing.expectEqualStrings("build-shell", args.session_name);
+    try std.testing.expect(!std.mem.endsWith(u8, args.session_name, ".log"));
 }
 
 fn printVersion(io: std.Io, cfg: *Cfg) !void {

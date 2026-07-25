@@ -73,19 +73,32 @@ pub fn build(b: *std.Build) void {
         run_step.dependOn(&run_cmd.step);
     }
 
-    // Test
+    // Dependency-free compile-time oracle: if the zmx module surface that
+    // sox consumes ever reaches ghostty-vt or build_options, this object
+    // fails to compile. It is intentionally an object, not a test target,
+    // because a test build also analyses util.zig's ghostty-coupled tests.
     {
-        const test_step = b.step("test", "Run unit tests");
-
-        // Dependency-free oracle: if src/lib.zig ever reaches ghostty-vt,
-        // this target fails to compile.
-        const lib_tests = b.addTest(.{
-            .root_module = zmx_mod,
-            .use_llvm = true,
-            .use_lld = !is_macos,
+        const check_mod = b.createModule(.{
+            .root_source_file = b.path("src/lib_check.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
         });
-        const run_lib_tests = b.addRunArtifact(lib_tests);
-        test_step.dependOn(&run_lib_tests.step);
+        check_mod.addImport("zmx", zmx_mod);
+
+        const check_step = b.step(
+            "check-lib-deps",
+            "Verify the zmx module surface has no ghostty-vt/build_options dependency",
+        );
+        const check_obj = b.addObject(.{
+            .name = "lib_check",
+            .root_module = check_mod,
+        });
+        check_step.dependOn(&check_obj.step);
+
+        // Wired into the default test step so it cannot be skipped.
+        const test_step = b.step("test", "Run unit tests");
+        test_step.dependOn(check_step);
 
         const test_module = b.addModule("test", .{
             .root_source_file = b.path("src/test.zig"),

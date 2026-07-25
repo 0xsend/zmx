@@ -6,8 +6,6 @@ const util_mod = @import("util.zig");
 pub const Cfg = main.Cfg;
 pub const Daemon = main.Daemon;
 pub const Client = main.Client;
-pub const attach = main.attach;
-pub const run = main.run;
 pub const ignoreSigpipe = main.ignoreSigpipe;
 
 pub const DaemonLoopFn = main.DaemonLoopFn;

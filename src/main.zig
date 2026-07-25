@@ -513,7 +513,7 @@ pub fn main(init: std.process.Init) !void {
 /// Client represents each terminal that has connected to a session.
 ///
 /// Multiple Clients can connect to a single session.
-const Client = struct {
+pub const Client = struct {
     alloc: std.mem.Allocator,
     socket_fd: i32,
     has_pending_output: bool = false,
@@ -530,7 +530,7 @@ const Client = struct {
 /// Cfg is zmx's configuration container.
 ///
 /// The purpose of this container is to hold anything that can be modified by the user.
-const Cfg = struct {
+pub const Cfg = struct {
     socket_dir: []const u8,
     log_dir: []const u8,
     max_scrollback: usize = 10_000_000,
@@ -665,7 +665,7 @@ test "Cfg.init uses custom modes from env vars" {
 /// crashes for one session won't crash all the other sessions.
 ///
 /// Conceptually it's also much simpler to reason about.
-const Daemon = struct {
+pub const Daemon = struct {
     io: std.Io,
     cfg: *Cfg,
     alloc: std.mem.Allocator,
@@ -885,7 +885,7 @@ const Daemon = struct {
 
     /// ensureSession "upserts" a session by checking if the unix socket exists already.
     /// If not it creates one and spawns the daemon.
-    fn ensureSession(self: *Daemon) !EnsureSessionResult {
+    pub fn ensureSession(self: *Daemon) !EnsureSessionResult {
         std.log.info("ensure session session={s}", .{self.session_name});
         var dir = try std.Io.Dir.openDirAbsolute(self.io, self.cfg.socket_dir, .{});
         defer dir.close(self.io);
@@ -2291,7 +2291,7 @@ fn switchSesh(daemon: *Daemon, current_sesh: []const u8) !void {
     };
 }
 
-fn attach(daemon: *Daemon) !void {
+pub fn attach(daemon: *Daemon) !void {
     const sesh = socket.getSeshNameFromEnv();
     if (sesh.len > 0) {
         return switchSesh(daemon, sesh);
@@ -2540,7 +2540,7 @@ fn send(alloc: std.mem.Allocator, io: std.Io, cfg: *Cfg, session_name: []const u
     };
 }
 
-fn run(daemon: *Daemon, detached: bool, command_args: [][]const u8) !void {
+pub fn run(daemon: *Daemon, detached: bool, command_args: [][]const u8) !void {
     const alloc = daemon.alloc;
     var buf: [4096]u8 = undefined;
     var w = std.Io.File.stdout().writer(daemon.io, &buf);
@@ -3168,7 +3168,7 @@ fn installWakeHandler(sig: u6) void {
     posix.sigaction(@as(posix.SIG, @enumFromInt(sig)), &act, null);
 }
 
-fn ignoreSigpipe() void {
+pub fn ignoreSigpipe() void {
     const act: posix.Sigaction = .{
         .handler = .{ .handler = posix.SIG.IGN },
         .mask = posix.sigemptyset(),

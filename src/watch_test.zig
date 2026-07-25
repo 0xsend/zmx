@@ -305,7 +305,7 @@ test "watch death journal loader filters before parsing by cursor" {
         var buf: [64]u8 = undefined;
         var w = std.Io.File.writer(file, std.testing.io, &buf);
         try w.seekTo(try file.length(std.testing.io));
-//         try w.interface.writeAll("{\"cursor\":1,\"event":");
+        //         try w.interface.writeAll("{\"cursor\":1,\"event":");
         try w.interface.flush();
     }
 

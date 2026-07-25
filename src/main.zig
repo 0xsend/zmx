@@ -710,13 +710,16 @@ pub const Daemon = struct {
         is_daemon: bool,
     };
 
-    fn logReInitArguments(
-        log_dir: []const u8,
-        session_name: []const u8,
-    ) LogReInitArguments {
+    /// The re-init hook's contract is the log *directory* and the *bare*
+    /// session name — never a joined path, never a `.log`-suffixed name. The
+    /// embedder appends both itself, so passing either pre-applied yields
+    /// `{dir}/{name}.log/{name}.log.log`. Deriving the pair here, from state
+    /// rather than from the caller's locals, is what makes the contract
+    /// assertable.
+    fn logReInitArguments(self: *const Daemon) LogReInitArguments {
         return .{
-            .log_dir = log_dir,
-            .session_name = session_name,
+            .log_dir = self.cfg.log_dir,
+            .session_name = self.session_name,
         };
     }
 
@@ -1016,10 +1019,7 @@ pub const Daemon = struct {
                 defer self.alloc.free(session_log_path);
                 const log_mode = std.Io.File.Permissions.fromMode(self.cfg.log_mode);
                 if (log_reinit_fn) |reinit| {
-                    const args = logReInitArguments(
-                        self.cfg.log_dir,
-                        self.session_name,
-                    );
+                    const args = self.logReInitArguments();
                     try reinit(self.alloc, args.log_dir, args.session_name);
                 } else {
                     try log_system.init(self.alloc, self.io, session_log_path, log_mode);
@@ -1455,15 +1455,35 @@ test "send queues PTY input without changing leader" {
 }
 
 test "log re-init hook receives the configured directory and bare session name" {
-    const args = Daemon.logReInitArguments(
-        "/var/log/zmx",
-        "build-shell",
-    );
+    var cfg = Cfg{
+        .socket_dir = "/run/zmx",
+        .log_dir = "/var/log/zmx",
+    };
+    var daemon = Daemon{
+        .cfg = &cfg,
+        .alloc = std.testing.allocator,
+        .clients = .empty,
+        .leader_client_fd = null,
+        .session_name = "build-shell",
+        .socket_path = "",
+        .io = std.testing.io,
+        .running = true,
+        .pid = 0,
+        .created_at = 0,
+    };
+    defer daemon.pty_write_buf.deinit(std.testing.allocator);
 
+    const args = daemon.logReInitArguments();
+
+    // Positive space: exactly the configured dir and the bare name.
     try std.testing.expectEqualStrings("/var/log/zmx", args.log_dir);
+    try std.testing.expectEqualStrings("build-shell", args.session_name);
+
+    // Negative space: this is the defect class. Passing the already-joined
+    // `{dir}/{name}.log` as the dir, or the already-suffixed `{name}.log` as
+    // the name, makes the embedder build `{dir}/{name}.log/{name}.log.log`.
     try std.testing.expect(std.mem.indexOf(u8, args.log_dir, "build-shell") == null);
     try std.testing.expect(!std.mem.endsWith(u8, args.log_dir, ".log"));
-    try std.testing.expectEqualStrings("build-shell", args.session_name);
     try std.testing.expect(!std.mem.endsWith(u8, args.session_name, ".log"));
 }
 

@@ -24,6 +24,10 @@ else switch (native_os) {
 };
 
 pub const SIG = system.SIG;
+/// Re-export: Zig 0.16 keeps `std.posix.SEEK` (and thus `system.SEEK`).
+pub const SEEK = std.posix.SEEK;
+/// Re-export: Zig 0.16 still defines `std.posix.LOCK` even though `flock` is gone.
+pub const LOCK = std.posix.LOCK;
 const E = system.E;
 const PATH_MAX = system.PATH_MAX;
 const pid_t = system.pid_t;
@@ -43,6 +47,10 @@ pub const socklen_t = system.socklen_t;
 
 pub fn getuid() uid_t {
     return system.getuid();
+}
+
+pub fn getpid() pid_t {
+    return system.getpid();
 }
 
 /// Get an environment variable.
@@ -434,6 +442,71 @@ pub fn fcntl(fd: fd_t, cmd: i32, arg: usize) FcntlError!usize {
     }
 }
 
+pub const FlockError = error{
+    WouldBlock,
+
+    /// The kernel ran out of memory for allocating file locks
+    SystemResources,
+
+    /// The underlying filesystem does not support file locks
+    FileLocksNotSupported,
+} || UnexpectedError;
+
+/// Depending on the operating system `flock` may or may not interact with
+/// `fcntl` locks made by other processes.
+pub fn flock(fd: fd_t, operation: i32) FlockError!void {
+    while (true) {
+        const rc = system.flock(fd, operation);
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .BADF => unreachable, // always a race condition
+            .INTR => continue,
+            .INVAL => unreachable, // invalid parameters
+            .NOLCK => return error.SystemResources,
+            .AGAIN => return error.WouldBlock,
+            .OPNOTSUPP => return error.FileLocksNotSupported,
+            else => |err| return unexpectedErrno(err),
+        }
+    }
+}
+
+pub const SeekError = error{
+    Unseekable,
+
+    /// In WASI, this error may occur when the file descriptor does
+    /// not hold the required rights to seek on it.
+    AccessDenied,
+} || UnexpectedError;
+
+/// Repositions the file offset for `fd` and returns the resulting absolute offset.
+/// `offset` is interpreted relative to `whence` (`SEEK.SET` / `SEEK.CUR` / `SEEK.END`).
+pub fn lseek(fd: fd_t, offset: i64, whence: i32) SeekError!u64 {
+    const lseek_sym = if (lfs64_abi) system.lseek64 else system.lseek;
+    while (true) {
+        const rc = lseek_sym(fd, offset, whence);
+        switch (errno(rc)) {
+            .SUCCESS => return @bitCast(rc),
+            .INTR => continue,
+            .BADF => unreachable, // always a race condition
+            .INVAL => return error.Unseekable,
+            .OVERFLOW => return error.Unseekable,
+            .SPIPE => return error.Unseekable,
+            .NXIO => return error.Unseekable,
+            else => |err| return unexpectedErrno(err),
+        }
+    }
+}
+
+/// Repositions the file offset to `offset` bytes from the start of the file.
+pub fn seekTo(fd: fd_t, offset: u64) SeekError!u64 {
+    return lseek(fd, @bitCast(offset), SEEK.SET);
+}
+
+/// Repositions the file offset to the end of the file and returns that offset.
+pub fn seekToEnd(fd: fd_t) SeekError!u64 {
+    return lseek(fd, 0, SEEK.END);
+}
+
 const WriteError = error{
     DiskQuota,
     FileTooBig,
@@ -524,6 +597,129 @@ pub fn write(fd: fd_t, bytes: []const u8) WriteError!usize {
             .BUSY => return error.DeviceBusy,
             .NXIO => return error.NoDevice,
             .MSGSIZE => return error.MessageTooBig,
+            else => |err| return unexpectedErrno(err),
+        }
+    }
+}
+
+pub const ReadError = error{
+    InputOutput,
+    SystemResources,
+    IsDir,
+    OperationAborted,
+    NotOpenForReading,
+
+    /// File descriptor does not hold the required rights to read from it.
+    AccessDenied,
+
+    /// This error occurs when no global event loop is configured,
+    /// and reading from the file descriptor would block.
+    WouldBlock,
+
+    /// Connection reset by peer.
+    ConnectionResetByPeer,
+
+    /// The process cannot access the file because another process has locked
+    /// a portion of the file. Windows-only.
+    LockViolation,
+
+    /// Remote side hung up (or a connection is otherwise broken).
+    ConnectionTimedOut,
+    NotConnected,
+
+    /// This error occurs in Linux if the process being read from
+    /// no longer exists.
+    ProcessNotFound,
+
+    /// Remote side hung up (or a connection is otherwise broken).
+    SocketNotConnected,
+} || UnexpectedError;
+
+pub const PReadError = ReadError || error{Unseekable};
+
+/// Number of bytes read is returned. Upon reading end-of-file, zero is returned.
+///
+/// Retries when interrupted by a signal. Does not change the file offset.
+///
+/// For POSIX systems, if `fd` is opened in non blocking mode, the function will
+/// return error.WouldBlock when EAGAIN is received.
+///
+/// Linux has a limit on how many bytes may be transferred in one `pread` call, which is `0x7ffff000`
+/// on both 64-bit and 32-bit systems. The limit on Darwin is `0x7fffffff`.
+/// The corresponding POSIX limit is `maxInt(isize)`.
+pub fn pread(fd: fd_t, buf: []u8, offset: u64) PReadError!usize {
+    if (buf.len == 0) return 0;
+    // Prevent EINVAL.
+    const max_count = switch (native_os) {
+        .linux => 0x7ffff000,
+        .macos, .ios, .watchos, .tvos, .visionos => maxInt(i32),
+        else => maxInt(isize),
+    };
+    const pread_sym = if (lfs64_abi) system.pread64 else system.pread;
+    while (true) {
+        const rc = pread_sym(fd, buf.ptr, @min(buf.len, max_count), @bitCast(offset));
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            .INVAL => unreachable,
+            .FAULT => unreachable,
+            .SRCH => return error.ProcessNotFound,
+            .AGAIN => return error.WouldBlock,
+            .BADF => return error.NotOpenForReading, // Can be a race condition.
+            .IO => return error.InputOutput,
+            .ISDIR => return error.IsDir,
+            .NOBUFS => return error.SystemResources,
+            .NOMEM => return error.SystemResources,
+            .NOTCONN => return error.SocketNotConnected,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .TIMEDOUT => return error.ConnectionTimedOut,
+            .NXIO => return error.Unseekable,
+            .SPIPE => return error.Unseekable,
+            .OVERFLOW => return error.Unseekable,
+            else => |err| return unexpectedErrno(err),
+        }
+    }
+}
+
+pub const PWriteError = WriteError || error{Unseekable};
+
+/// Write to a file descriptor at a fixed position without changing the file offset.
+/// Retries when interrupted by a signal.
+/// Returns the number of bytes written. If nonzero bytes were supplied, this will be nonzero.
+///
+/// Linux has a limit on how many bytes may be transferred in one `pwrite` call, which is `0x7ffff000`
+/// on both 64-bit and 32-bit systems. The limit on Darwin is `0x7fffffff`.
+/// The corresponding POSIX limit is `maxInt(isize)`.
+pub fn pwrite(fd: fd_t, bytes: []const u8, offset: u64) PWriteError!usize {
+    if (bytes.len == 0) return 0;
+    // Prevent EINVAL.
+    const max_count = switch (native_os) {
+        .linux => 0x7ffff000,
+        .macos, .ios, .watchos, .tvos, .visionos => maxInt(i32),
+        else => maxInt(isize),
+    };
+    const pwrite_sym = if (lfs64_abi) system.pwrite64 else system.pwrite;
+    while (true) {
+        const rc = pwrite_sym(fd, bytes.ptr, @min(bytes.len, max_count), @bitCast(offset));
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            .INVAL => return error.InvalidArgument,
+            .FAULT => unreachable,
+            .SRCH => return error.ProcessNotFound,
+            .AGAIN => return error.WouldBlock,
+            .BADF => return error.NotOpenForWriting, // Can be a race condition.
+            .DESTADDRREQ => unreachable, // `connect` was never called.
+            .DQUOT => return error.DiskQuota,
+            .FBIG => return error.FileTooBig,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            .PERM => return error.PermissionDenied,
+            .PIPE => return error.BrokenPipe,
+            .NXIO => return error.Unseekable,
+            .SPIPE => return error.Unseekable,
+            .OVERFLOW => return error.Unseekable,
+            .BUSY => return error.DeviceBusy,
             else => |err| return unexpectedErrno(err),
         }
     }
@@ -1167,4 +1363,97 @@ pub fn initUnix(path: []const u8) !Address {
     @memcpy(sock_addr.path[0..path.len], path);
 
     return Address{ .un = sock_addr };
+}
+
+test "getpid matches libc and is positive" {
+    const pid = getpid();
+    try std.testing.expect(pid > 0);
+    try std.testing.expectEqual(std.c.getpid(), pid);
+}
+
+test "seekToEnd seekTo lseek return absolute offsets" {
+    const testing = std.testing;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file = try tmp.dir.createFile(io, "seek.bin", .{ .read = true });
+    defer file.close(io);
+    const fd = file.handle;
+
+    const payload = "abcdefghij"; // 10 bytes
+    const written = try write(fd, payload);
+    try testing.expectEqual(@as(usize, payload.len), written);
+
+    const end_off = try seekToEnd(fd);
+    try testing.expectEqual(@as(u64, payload.len), end_off);
+
+    // lseek with SEEK.CUR from the end should still report the same absolute offset.
+    const cur_off = try lseek(fd, 0, SEEK.CUR);
+    try testing.expectEqual(@as(u64, payload.len), cur_off);
+
+    const start_off = try seekTo(fd, 0);
+    try testing.expectEqual(@as(u64, 0), start_off);
+
+    var first: [1]u8 = undefined;
+    const n = system.read(fd, &first, 1);
+    try testing.expectEqual(E.SUCCESS, errno(n));
+    try testing.expectEqual(@as(usize, 1), @as(usize, @intCast(n)));
+    try testing.expectEqual(@as(u8, payload[0]), first[0]);
+}
+
+test "pread and pwrite do not move the file offset" {
+    const testing = std.testing;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file = try tmp.dir.createFile(io, "posio.bin", .{ .read = true });
+    defer file.close(io);
+    const fd = file.handle;
+
+    // Seed the file so offset 0 is defined, then park the cursor at a known position.
+    _ = try write(fd, "XXXX");
+    const parked = try seekTo(fd, 2);
+    try testing.expectEqual(@as(u64, 2), parked);
+
+    const before = try lseek(fd, 0, SEEK.CUR);
+    try testing.expectEqual(@as(u64, 2), before);
+
+    const chunk = "YZ";
+    const wrote = try pwrite(fd, chunk, 1);
+    try testing.expectEqual(@as(usize, chunk.len), wrote);
+
+    const after_pwrite = try lseek(fd, 0, SEEK.CUR);
+    try testing.expectEqual(before, after_pwrite);
+
+    var buf: [2]u8 = undefined;
+    const got = try pread(fd, &buf, 1);
+    try testing.expectEqual(@as(usize, 2), got);
+    try testing.expectEqualStrings(chunk, buf[0..got]);
+
+    const after_pread = try lseek(fd, 0, SEEK.CUR);
+    try testing.expectEqual(before, after_pread);
+}
+
+test "flock exclusive blocks a second independent fd" {
+    const testing = std.testing;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const holder = try tmp.dir.createFile(io, "lock.bin", .{ .read = true });
+    defer holder.close(io);
+    const contender = try tmp.dir.openFile(io, "lock.bin", .{ .mode = .read_write });
+    defer contender.close(io);
+
+    try flock(holder.handle, LOCK.EX);
+    try testing.expectError(error.WouldBlock, flock(contender.handle, LOCK.EX | LOCK.NB));
+
+    try flock(holder.handle, LOCK.UN);
+    try flock(contender.handle, LOCK.EX | LOCK.NB);
+    try flock(contender.handle, LOCK.UN);
 }

@@ -49,6 +49,20 @@ pub const SessionSocketEntry = struct {
     }
 };
 
+/// Kill a backing by name under one deadline without reaping the socket.
+/// Confirmation and roster mutation remain the caller's responsibility.
+pub fn killSessionNoReapWithin(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    socket_dir: []const u8,
+    name: []const u8,
+    timeout_ms: u32,
+) ipc.DeadlineProbeError!void {
+    const socket_path = socket_mod.getSocketPath(alloc, socket_dir, name) catch return error.Transport;
+    defer alloc.free(socket_path);
+    return ipc.killSessionWithin(alloc, io, socket_path, timeout_ms);
+}
+
 /// Enumerate only direct Unix-domain socket entries in `socket_dir` without
 /// connecting, probing, deleting, or otherwise mutating the namespace.
 ///

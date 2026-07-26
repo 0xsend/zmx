@@ -268,11 +268,19 @@ const Deadline = struct {
 
 fn waitReady(fd: i32, events: i16, deadline: *Deadline) DeadlineProbeError!i16 {
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
-    const remaining = deadline.remainingMs() orelse return error.Timeout;
-    const count = posix.poll(&fds, remaining) catch return error.Transport;
-    if (count == 0) return error.Timeout;
-    if (fds[0].revents & posix.POLL.NVAL != 0) return error.Transport;
-    return fds[0].revents;
+    // This loop is bounded by the monotonic absolute deadline. An interrupt
+    // retries only with the remaining budget, never the original timeout.
+    while (true) {
+        const remaining = deadline.remainingMs() orelse return error.Timeout;
+        fds[0].revents = 0;
+        const count = lib_posix.pollInterruptible(&fds, remaining) catch |err| switch (err) {
+            error.SignalInterrupt => continue,
+            else => return error.Transport,
+        };
+        if (count == 0) return error.Timeout;
+        if (fds[0].revents & posix.POLL.NVAL != 0) return error.Transport;
+        return fds[0].revents;
+    }
 }
 
 fn connectWithin(socket_path: []const u8, deadline: *Deadline) DeadlineProbeError!i32 {
@@ -712,6 +720,94 @@ test "probeSessionWithin deadline bounds a non-answering Info peer" {
     try std.testing.expect(elapsed_ms < 500);
     thread.join();
     try std.testing.expect(server.err == null);
+}
+
+fn interruptPollingThread(_: posix.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {}
+
+test "probeSessionWithin recomputes its poll budget after EINTR" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testSocketPath(alloc, io, &tmp, "interruptible-poll.sock");
+    defer alloc.free(path);
+    const listener = try socket.createSocket(path);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    const Server = struct {
+        fd: posix.fd_t,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.err = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            defer lib_posix.close(self.fd);
+            var poll_fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&poll_fds, 1_000) == 0) return error.Timeout;
+            const client = try lib_posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC);
+            defer lib_posix.close(client);
+            // Accept but never answer Info, leaving the client in waitReady.
+            std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(1_000), .real) catch {};
+        }
+    };
+    var server = Server{ .fd = listener };
+    const server_thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer server_thread.join();
+
+    const Probe = struct {
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        result: ?DeadlineProbeError = null,
+        elapsed_ms: i64 = 0,
+
+        fn run(self: *@This()) void {
+            const start = std.Io.Timestamp.now(self.io, .awake);
+            const probe = probeSessionWithin(self.alloc, self.io, self.path, 150);
+            self.elapsed_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - start.toMilliseconds();
+            if (probe) |value| {
+                value.deinit();
+            } else |err| {
+                self.result = err;
+            }
+            self.completed.store(true, .release);
+        }
+    };
+    var probe = Probe{ .alloc = alloc, .io = io, .path = path };
+    const probe_thread = try std.Thread.spawn(.{}, Probe.run, .{&probe});
+    var probe_joined = false;
+    errdefer if (!probe_joined) probe_thread.join();
+
+    // Do not set SA.RESTART: each targeted SIGUSR1 must interrupt poll so the
+    // test distinguishes a fixed deadline from a restarted full timeout.
+    const action: posix.Sigaction = .{
+        .handler = .{ .sigaction = interruptPollingThread },
+        .mask = posix.sigemptyset(),
+        .flags = posix.SA.SIGINFO,
+    };
+    var previous_action: posix.Sigaction = undefined;
+    posix.sigaction(posix.SIG.USR1, &action, &previous_action);
+    defer posix.sigaction(posix.SIG.USR1, &previous_action, null);
+
+    var signal_attempts: u8 = 0;
+    while (signal_attempts < 15 and !probe.completed.load(.acquire)) : (signal_attempts += 1) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .real) catch {};
+        if (probe.completed.load(.acquire)) break;
+        const signal_result = std.c.pthread_kill(probe_thread.getHandle(), posix.SIG.USR1);
+        try std.testing.expectEqual(@as(c_int, 0), signal_result);
+    }
+
+    probe_thread.join();
+    probe_joined = true;
+    // The old std.posix.poll path starts a new 150 ms wait for every EINTR.
+    try std.testing.expectEqual(error.Timeout, probe.result.?);
+    try std.testing.expect(probe.elapsed_ms >= 0);
+    try std.testing.expect(probe.elapsed_ms < 300);
 }
 
 test "probeSessionWithin distinguishes ConnectionRefused from SessionAbsent" {

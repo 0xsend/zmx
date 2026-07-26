@@ -285,6 +285,29 @@ pub fn getsockopt(
     }
 }
 
+pub const PollInterruptibleError = error{
+    /// The kernel had no space to allocate file descriptor tables.
+    SystemResources,
+
+    /// The wait was interrupted by a signal. The caller owns the retry so it
+    /// can recompute its remaining budget instead of restarting the full wait.
+    SignalInterrupt,
+} || UnexpectedError;
+
+/// Poll once without retrying signal interruption.
+pub fn pollInterruptible(fds: []std.posix.pollfd, timeout_ms: i32) PollInterruptibleError!usize {
+    const fds_count = std.math.cast(system.nfds_t, fds.len) orelse return error.SystemResources;
+    const rc = system.poll(fds.ptr, fds_count, timeout_ms);
+    switch (errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .FAULT => unreachable,
+        .INTR => return error.SignalInterrupt,
+        .INVAL => unreachable,
+        .NOMEM => return error.SystemResources,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
 const BindError = error{
     /// The address is protected, and the user is not the superuser.
     /// For UNIX domain sockets: Search permission is denied on  a  component

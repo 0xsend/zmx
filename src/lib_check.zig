@@ -17,4 +17,18 @@ comptime {
     _ = lib.ipc;
     _ = &lib.util.findTaskExitMarker;
     _ = &lib.util.respondToDeviceAttributes;
+
+    // U3's sox-original surface. Without these the oracle silently stops
+    // covering the newest exports — the same vacuous-oracle failure this
+    // campaign has already shipped three times.
+    _ = lib.SessionEntry;
+    _ = lib.watch;
+    _ = lib.AttachExistingError;
+    _ = lib.SessionSocketEntry;
+    _ = &lib.listSessionSockets;
+    _ = &lib.attachExisting;
+    _ = &lib.attachExistingInteractive;
+    _ = &lib.resizePty;
+    _ = &lib.setupSigtermHandler;
+    _ = &lib.checkSigterm;
 }

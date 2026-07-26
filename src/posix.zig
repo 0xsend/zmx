@@ -286,7 +286,8 @@ pub fn getsockopt(
 }
 
 pub const PollInterruptibleError = error{
-    /// The kernel had no space to allocate file descriptor tables.
+    /// The kernel had no space to allocate file descriptor tables, or the
+    /// caller asked to poll more descriptors than the process limit allows.
     SystemResources,
 
     /// The wait was interrupted by a signal. The caller owns the retry so it
@@ -300,9 +301,14 @@ pub fn pollInterruptible(fds: []std.posix.pollfd, timeout_ms: i32) PollInterrupt
     const rc = system.poll(fds.ptr, fds_count, timeout_ms);
     switch (errno(rc)) {
         .SUCCESS => return @intCast(rc),
+        // EFAULT is a bad pointer — a programmer error, so it stays asserted.
         .FAULT => unreachable,
         .INTR => return error.SignalInterrupt,
-        .INVAL => unreachable,
+        // EINVAL is reachable on a *public* helper: the kernel returns it when
+        // nfds exceeds the process descriptor limit. That is an operating
+        // error, so it is reported rather than asserted. `waitReady` always
+        // passes one fd and cannot hit it, but this is not a private helper.
+        .INVAL => return error.SystemResources,
         .NOMEM => return error.SystemResources,
         else => |err| return unexpectedErrno(err),
     }

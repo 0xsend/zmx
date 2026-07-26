@@ -550,6 +550,14 @@ fn createSocketWithBacklog(path: []const u8, backlog: u31) !posix.fd_t {
     return fd;
 }
 
+// HONESTY NOTE — this test has never been observed red on macOS. Reverting the
+// `SOCK.NONBLOCK` fix leaves it passing (only its `writeWithin` sibling turns
+// red), because Darwin's AF_UNIX accept queue would not stay saturated even
+// with 64 retained non-blocking fillers. It is therefore a bounded regression
+// guard for platforms where a blocking `connect` can genuinely stall — not
+// evidence that the connect path is deadline-bounded here. Do not cite it as
+// coverage; the proven oracle for this fix is "writeWithin bounds a
+// non-draining peer".
 test "probeSessionWithin bounds a saturated listener backlog" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

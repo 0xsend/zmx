@@ -31,4 +31,11 @@ comptime {
     _ = &lib.resizePty;
     _ = &lib.setupSigtermHandler;
     _ = &lib.checkSigterm;
+
+    // U4's deadline-bounded no-reap surface. Without these the oracle
+    // silently stops covering the newest exports.
+    _ = lib.ipc.DeadlineProbeError;
+    _ = &lib.ipc.probeSessionWithin;
+    _ = &lib.ipc.killSessionWithin;
+    _ = &lib.killSessionNoReapWithin;
 }

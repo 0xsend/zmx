@@ -27,9 +27,11 @@ pub const attachExisting = session.attachExisting;
 pub const attachExistingInteractive = session.attachExistingInteractive;
 pub const resizePty = session.resizePty;
 pub const setupSigtermHandler = session.setupSigtermHandler;
-pub const setupSigwinchHandler = session.setupSigwinchHandler;
 pub const checkSigterm = session.checkSigterm;
-pub const checkSigwinch = session.checkSigwinch;
+// setupSigwinchHandler / checkSigwinch are deliberately NOT re-exported. No sox
+// call site consumes them, and the SIGWINCH flag handler is silently replaced
+// by `clientLoop`'s wake handler on any interactive attach — so exporting it
+// would publish a trap. Reachable as `zmx.session.*` if ever genuinely needed.
 
 /// A backing socket discovered without connecting to it. Sox uses this view
 /// while deciding whether an existing roster row is still live: connecting

@@ -35,10 +35,14 @@ fn handleSigterm(_: posix.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callco
 // Note: Zig's std.posix.poll() retries on EINTR internally, so SIGWINCH
 // alone won't wake a poll call. Resize is deferred until the next I/O event.
 //
-// WARNING: upstream's CLI `attach` installs a self-pipe wake handler for
-// SIG.WINCH via `installWakeHandler` (main.zig). `sigaction` is last-writer-
-// wins, so the atomic-flag handler below must never be installed in the same
-// process as upstream's wake-pipe handler.
+// WARNING — this one is actually reachable, unlike its SIGTERM sibling.
+// `clientLoop` installs a self-pipe wake handler for SIG.WINCH
+// (`installWakeHandler`, main.zig:2787), and every interactive attach reaches
+// `clientLoop` through `attachInteractiveClient` — including the embedder's
+// `attachExistingInteractive`. `sigaction` is last-writer-wins, so an embedder
+// that calls this and then attaches has its flag handler silently replaced.
+// Deliberately not re-exported from lib.zig for that reason; no sox call site
+// consumes it.
 pub fn setupSigwinchHandler() void {
     const act: posix.Sigaction = .{
         .handler = .{ .sigaction = handleSigwinch },
@@ -48,10 +52,12 @@ pub fn setupSigwinchHandler() void {
     posix.sigaction(posix.SIG.WINCH, &act, null);
 }
 
-// WARNING: upstream's daemon loop installs a self-pipe wake handler for
-// SIG.TERM via `installWakeHandler` (main.zig). Embedders that provide their
-// own daemon loop (via `DaemonLoopFn`) do not run upstream's loop, so the
-// two handlers are not installed together on the library-embedding path.
+// Upstream installs a SIG.TERM wake handler at `daemonLoop` (main.zig:2967).
+// That is not reachable here: an embedder supplies its own loop through
+// `DaemonLoopFn`, so upstream's `daemonLoop` never runs in its process and
+// this flag handler is the only SIG.TERM disposition. The callback seam is
+// what makes that true — if an embedder ever runs upstream's daemon loop
+// directly, this handler loses the race and its SIGTERM is never observed.
 pub fn setupSigtermHandler() void {
     const act: posix.Sigaction = .{
         .handler = .{ .sigaction = handleSigterm },
@@ -89,6 +95,11 @@ pub const AttachExistingError = error{
 pub fn attachExisting(socket_path: []const u8) AttachExistingError!i32 {
     return socket.sessionConnect(socket_path) catch |err| switch (err) {
         error.FileNotFound => error.SessionAbsent,
+        // A refusal is the positive death proof, and it is the whole reason
+        // this entry point exists — collapsing it into SessionTransport makes
+        // the declared SessionRefused unreachable and silently strands the
+        // embedder's proof path on a generic transport failure.
+        error.ConnectionRefused => error.SessionRefused,
         else => error.SessionTransport,
     };
 }
@@ -134,9 +145,36 @@ test "attachExisting maps absent socket to SessionAbsent" {
     try std.testing.expectError(error.SessionAbsent, result);
 }
 
+test "attachExisting maps a refused socket to SessionRefused" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const socket_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(socket_dir);
+    const socket_path = try socket.getSocketPath(alloc, socket_dir, "refused");
+    defer alloc.free(socket_path);
+
+    // Bind+listen, then drop the listener while leaving the socket file in
+    // place. That is precisely the shape of a dead backing — the path still
+    // resolves, so it is not "absent", but every connect is refused. Telling
+    // those two apart is the entire contract of this entry point.
+    const fd = try socket.createSocket(socket_path);
+    lib_posix.close(fd);
+
+    try std.testing.expectError(error.SessionRefused, attachExisting(socket_path));
+}
+
 test "checkSigterm swap clears flag" {
     // Ensure a clean slate from any previous signal state.
     _ = sigterm_received.swap(false, .acq_rel);
+
+    // Tests share one process, so leaving this handler installed would let a
+    // later test's SIGTERM set our flag (or lose its own default disposition).
+    var prev: posix.Sigaction = undefined;
+    posix.sigaction(posix.SIG.TERM, null, &prev);
+    defer posix.sigaction(posix.SIG.TERM, &prev, null);
 
     setupSigtermHandler();
     try posix.kill(lib_posix.getpid(), posix.SIG.TERM);

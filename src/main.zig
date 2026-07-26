@@ -697,6 +697,8 @@ pub const Daemon = struct {
     has_pty_output: bool = false,
     has_had_client: bool = false,
     has_terminal_client: bool = false, // true only after a real attach (.Init received)
+    loop_fn: DaemonLoopFn = undefined,
+    log_reinit_fn: ?LogReInitFn = null,
     created_at: u64, // unix timestamp (ns)
     is_task_mode: bool = false, // flag for when session is run as a task
     task_exit_code: ?u8 = null, // null = running or n/a, set when task completes
@@ -2373,7 +2375,18 @@ pub fn attach(
     const result = try daemon.ensureSession(loop_fn, log_reinit_fn);
     if (result.is_daemon) return;
 
+    daemon.loop_fn = loop_fn;
+    daemon.log_reinit_fn = log_reinit_fn;
     const client_sock = try socket.sessionConnect(daemon.socket_path);
+    return attachInteractiveClient(daemon, client_sock);
+}
+
+/// Shared interactive terminal/client loop. Both `attach` and library
+/// consumers arrive here only after choosing their explicitly separate
+/// lifecycle behavior. This is upstream's interactive path extracted
+/// unchanged from `attach` so embedders can run it on an already-existing
+/// backing socket.
+pub fn attachInteractiveClient(daemon: *Daemon, client_sock: i32) !void {
     std.log.info("attached session={s}", .{daemon.session_name});
     //  This is typically used with tcsetattr() to modify terminal settings.
     //      - you first get the current settings with tcgetattr()
@@ -2455,8 +2468,10 @@ pub fn attach(
                     .cwd = cwd,
                     .created_at = @intCast(std.Io.Timestamp.now(daemon.io, .real).nanoseconds),
                     .leader_client_fd = null,
+                    .loop_fn = daemon.loop_fn,
+                    .log_reinit_fn = daemon.log_reinit_fn,
                 };
-                return attach(&target_daemon, loop_fn, log_reinit_fn);
+                return attach(&target_daemon, daemon.loop_fn, daemon.log_reinit_fn);
             }
         },
     }

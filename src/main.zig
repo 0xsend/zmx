@@ -697,7 +697,12 @@ pub const Daemon = struct {
     has_pty_output: bool = false,
     has_had_client: bool = false,
     has_terminal_client: bool = false, // true only after a real attach (.Init received)
-    loop_fn: DaemonLoopFn = undefined,
+    // Only `attach` populates these, and only the switch-session branch of
+    // `attachInteractiveClient` reads them. Optional rather than `undefined`:
+    // an embedder reaching the shared loop through `attachExistingInteractive`
+    // never sets them, and a `DaemonLoopFn = undefined` field would make that
+    // path call a garbage pointer on a socket-driven message rather than fail.
+    loop_fn: ?DaemonLoopFn = null,
     log_reinit_fn: ?LogReInitFn = null,
     created_at: u64, // unix timestamp (ns)
     is_task_mode: bool = false, // flag for when session is run as a task
@@ -2439,6 +2444,11 @@ pub fn attachInteractiveClient(daemon: *Daemon, client_sock: i32) !void {
         .detach => return,
         .switch_session => {
             if (looper.session_name) |session_name| {
+                // Switching re-enters `attach`, which needs the callbacks the
+                // original caller supplied. An embedder that entered through
+                // `attachExistingInteractive` supplied none, so refuse the
+                // switch rather than recursing with a missing loop.
+                const loop_fn = daemon.loop_fn orelse return error.SwitchSessionUnavailable;
                 var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const cwd_len = std.process.currentPath(daemon.io, &cwd_buf) catch 0;
                 const cwd = cwd_buf[0..cwd_len];
@@ -2468,10 +2478,10 @@ pub fn attachInteractiveClient(daemon: *Daemon, client_sock: i32) !void {
                     .cwd = cwd,
                     .created_at = @intCast(std.Io.Timestamp.now(daemon.io, .real).nanoseconds),
                     .leader_client_fd = null,
-                    .loop_fn = daemon.loop_fn,
+                    .loop_fn = loop_fn,
                     .log_reinit_fn = daemon.log_reinit_fn,
                 };
-                return attach(&target_daemon, daemon.loop_fn, daemon.log_reinit_fn);
+                return attach(&target_daemon, loop_fn, daemon.log_reinit_fn);
             }
         },
     }

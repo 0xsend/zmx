@@ -38,6 +38,8 @@ const fd_t = system.fd_t;
 const mode_t = system.mode_t;
 const socket_t = fd_t;
 const SOCK = system.SOCK;
+pub const SOL = system.SOL;
+pub const SO = system.SO;
 const F = system.F;
 const O = system.O;
 const AF = system.AF;
@@ -244,6 +246,40 @@ pub fn connect(sock: socket_t, sock_addr: *const sockaddr, len: socklen_t) Conne
             .TIMEDOUT => return error.ConnectionTimedOut,
             .NOENT => return error.FileNotFound, // Returned when socket is AF.UNIX and the given path does not exist.
             .CONNABORTED => unreachable, // Tried to reuse socket that previously received error.ConnectionRefused.
+            else => |err| return unexpectedErrno(err),
+        }
+    }
+}
+
+const GetSockOptError = error{
+    PermissionDenied,
+    InvalidArgument,
+    NotSocket,
+} || UnexpectedError;
+
+/// Read a socket option, retrying interruption before returning an error.
+pub fn getsockopt(
+    sock: socket_t,
+    level: i32,
+    optname: u32,
+    optval: *anyopaque,
+    optlen: *socklen_t,
+) GetSockOptError!void {
+    while (true) {
+        const rc = if (use_libc)
+            system.getsockopt(sock, level, optname, optval, optlen)
+        else switch (native_os) {
+            .linux => linux.getsockopt(sock, level, optname, @ptrCast(optval), optlen),
+            else => unreachable,
+        };
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .ACCES, .PERM => return error.PermissionDenied,
+            .BADF => unreachable, // Callers pass a live socket descriptor.
+            .FAULT => unreachable, // optval and optlen are caller-owned valid pointers.
+            .INVAL => return error.InvalidArgument,
+            .NOTSOCK => return error.NotSocket,
             else => |err| return unexpectedErrno(err),
         }
     }

@@ -216,6 +216,7 @@ const SessionProbeError = error{
     InfoSizeMismatch,
 };
 
+/// The returned fd remains nonblocking. Sox reads `info` then closes it.
 const SessionProbeResult = struct {
     fd: i32,
     info: Info,
@@ -270,7 +271,7 @@ fn waitReady(fd: i32, events: i16, deadline: *Deadline) DeadlineProbeError!i16 {
     const remaining = deadline.remainingMs() orelse return error.Timeout;
     const count = posix.poll(&fds, remaining) catch return error.Transport;
     if (count == 0) return error.Timeout;
-    if (fds[0].revents & (posix.POLL.ERR | posix.POLL.NVAL) != 0) return error.Transport;
+    if (fds[0].revents & posix.POLL.NVAL != 0) return error.Transport;
     return fds[0].revents;
 }
 
@@ -281,12 +282,34 @@ fn connectWithin(socket_path: []const u8, deadline: *Deadline) DeadlineProbeErro
     // Collapsing either into Transport strands sox's roster decision.
     if (socket_path.len == 0) return error.Transport;
     var unix_addr = lib_posix.initUnix(socket_path) catch return error.Transport;
-    const fd = lib_posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0) catch return error.Transport;
+    const fd = lib_posix.socket(
+        posix.AF.UNIX,
+        posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
+        0,
+    ) catch return error.Transport;
     errdefer lib_posix.close(fd);
 
     lib_posix.connect(fd, &unix_addr.any, unix_addr.getOsSockLen()) catch |err| return switch (err) {
         error.FileNotFound => error.SessionAbsent,
         error.ConnectionRefused => error.ConnectionRefused,
+        error.WouldBlock => {
+            _ = try waitReady(fd, posix.POLL.OUT, deadline);
+            var socket_error: i32 = 0;
+            var socket_error_len: lib_posix.socklen_t = @sizeOf(i32);
+            lib_posix.getsockopt(
+                fd,
+                lib_posix.SOL.SOCKET,
+                lib_posix.SO.ERROR,
+                &socket_error,
+                &socket_error_len,
+            ) catch return error.Transport;
+            return switch (socket_error) {
+                0 => fd,
+                @intFromEnum(posix.E.CONNREFUSED) => error.ConnectionRefused,
+                @intFromEnum(posix.E.NOENT) => error.SessionAbsent,
+                else => error.Transport,
+            };
+        },
         else => error.Transport,
     };
     return fd;
@@ -294,12 +317,14 @@ fn connectWithin(socket_path: []const u8, deadline: *Deadline) DeadlineProbeErro
 
 fn writeWithin(fd: i32, bytes: []const u8, deadline: *Deadline) DeadlineProbeError!void {
     var written: usize = 0;
-    // Bound by payload length; each WouldBlock rechecks the shared deadline.
+    // Bound by payload length; lib_posix.write retries EINTR and each attempt
+    // checks the shared deadline before a nonblocking write.
     while (written < bytes.len) {
+        if (deadline.remainingMs() == null) return error.Timeout;
         const count = lib_posix.write(fd, bytes[written..]) catch |err| switch (err) {
             error.WouldBlock => {
                 const events = try waitReady(fd, posix.POLL.OUT, deadline);
-                if (events & posix.POLL.HUP != 0) return error.Transport;
+                if (events & (posix.POLL.ERR | posix.POLL.HUP) != 0) return error.Transport;
                 continue;
             },
             else => return error.Transport,
@@ -329,6 +354,7 @@ fn readInfoWithin(alloc: std.mem.Allocator, fd: i32, deadline: *Deadline) Deadli
             return std.mem.bytesToValue(Info, message.payload[0..@sizeOf(Info)]);
         }
         const events = try waitReady(fd, posix.POLL.IN, deadline);
+        if (events & posix.POLL.ERR != 0) return error.Transport;
         if (events & posix.POLL.IN != 0) {
             const n = buffer.read(fd) catch |err| switch (err) {
                 error.WouldBlock => continue,
@@ -513,6 +539,126 @@ fn testSocketPath(alloc: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir
     const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(root);
     return std.fs.path.join(alloc, &.{ root, name });
+}
+
+fn createSocketWithBacklog(path: []const u8, backlog: u31) !posix.fd_t {
+    const fd = try lib_posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer lib_posix.close(fd);
+    var unix_addr = try lib_posix.initUnix(path);
+    try lib_posix.bind(fd, &unix_addr.any, unix_addr.getOsSockLen());
+    try lib_posix.listen(fd, backlog);
+    return fd;
+}
+
+test "probeSessionWithin bounds a saturated listener backlog" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testSocketPath(alloc, io, &tmp, "backlog.sock");
+    defer alloc.free(path);
+    const listener = try createSocketWithBacklog(path, 0);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    var unix_addr = try lib_posix.initUnix(path);
+    var fillers: [64]posix.fd_t = undefined;
+    var fillers_len: usize = 0;
+    defer for (fillers[0..fillers_len]) |fd| lib_posix.close(fd);
+    for (&fillers) |*filler| {
+        filler.* = try lib_posix.socket(
+            posix.AF.UNIX,
+            posix.SOCK.STREAM | posix.SOCK.NONBLOCK | posix.SOCK.CLOEXEC,
+            0,
+        );
+        lib_posix.connect(filler.*, &unix_addr.any, unix_addr.getOsSockLen()) catch |err| switch (err) {
+            error.WouldBlock => {},
+            else => return err,
+        };
+        fillers_len += 1;
+    }
+
+    const Probe = struct {
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+        completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        result: ?DeadlineProbeError = null,
+
+        fn run(self: *@This()) void {
+            const probe = probeSessionWithin(self.alloc, self.io, self.path, 150);
+            if (probe) |value| {
+                value.deinit();
+            } else |err| {
+                self.result = err;
+            }
+            self.completed.store(true, .release);
+        }
+    };
+    var probe = Probe{ .alloc = alloc, .io = io, .path = path };
+    const thread = try std.Thread.spawn(.{}, Probe.run, .{&probe});
+
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(350), .real) catch {};
+    const completed_within_bound = probe.completed.load(.acquire);
+    lib_posix.close(listener);
+    thread.join();
+
+    // A blocking connect remains stuck behind the unaccepted filler. Release
+    // the listener only after measuring so a red run can still join cleanly.
+    try std.testing.expect(completed_within_bound);
+    try std.testing.expectEqual(error.Timeout, probe.result.?);
+}
+
+test "writeWithin bounds a non-draining peer" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testSocketPath(alloc, io, &tmp, "write-stall.sock");
+    defer alloc.free(path);
+    const listener = try socket.createSocket(path);
+    defer lib_posix.close(listener);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    const Server = struct {
+        fd: posix.fd_t,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.err = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            var poll_fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&poll_fds, 1_000) == 0) return error.Timeout;
+            const client = try lib_posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC);
+            defer lib_posix.close(client);
+            // Keep the accepted socket open but never drain the peer's write.
+            std.Io.sleep(std.testing.io, std.Io.Duration.fromMilliseconds(400), .real) catch {};
+        }
+    };
+    var server = Server{ .fd = listener };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+
+    // Exercise the production connection path: it retains nonblocking mode.
+    var connect_deadline = Deadline.start(io, 1_000);
+    const client = try connectWithin(path, &connect_deadline);
+    defer lib_posix.close(client);
+
+    const payload = try alloc.alloc(u8, 8 * 1024 * 1024);
+    defer alloc.free(payload);
+    @memset(payload, 0xA5);
+    var deadline = Deadline.start(io, 50);
+    const start = std.Io.Timestamp.now(io, .awake);
+    const result = writeWithin(client, payload, &deadline);
+    const elapsed_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - start.toMilliseconds();
+
+    try std.testing.expect(elapsed_ms >= 0);
+    try std.testing.expect(elapsed_ms < 300);
+    try std.testing.expectError(error.Timeout, result);
+    thread.join();
+    try std.testing.expect(server.err == null);
 }
 
 test "probeSessionWithin deadline bounds a non-answering Info peer" {

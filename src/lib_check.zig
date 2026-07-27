@@ -23,6 +23,11 @@ comptime {
     // campaign has already shipped three times.
     _ = lib.SessionEntry;
     _ = lib.watch;
+    // Named explicitly: `_ = lib.watch` only references the module, and Zig
+    // does not analyse a module's decls just because the module is mentioned.
+    // sox frames its local hub connections with this exact value.
+    _ = lib.watch.watch_tag;
+    _ = lib.ChildReapedFn;
     _ = lib.AttachExistingError;
     _ = lib.SessionSocketEntry;
     _ = &lib.listSessionSockets;

@@ -12,6 +12,7 @@ pub const ignoreSigpipe = main.ignoreSigpipe;
 
 pub const DaemonLoopFn = main.DaemonLoopFn;
 pub const LogReInitFn = main.LogReInitFn;
+pub const ChildReapedFn = main.ChildReapedFn;
 
 pub const socket = socket_mod;
 pub const ipc = ipc_mod;

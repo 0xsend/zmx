@@ -8,7 +8,18 @@ const util = @import("util.zig");
 /// The watch hub uses tag value 11, which was named `watch_tag` on the fork.
 /// Upstream's enum names the same value `.Switch`; using `@enumFromInt`
 /// keeps the wire byte identical without depending on the name.
-const watch_tag: ipc.Tag = @enumFromInt(11);
+///
+/// Exported because sox reimplements this hub's connection handling locally
+/// (`LocalWatchHubConnection`) and must frame with the identical value. Two
+/// constants that have to agree is the bug this prevents: the byte is the
+/// protocol, so it gets exactly one definition.
+///
+/// The value is deliberately *not* moved off 11 to dodge the `.Switch`
+/// overlap. The two meanings live on different sockets — watch payload on the
+/// hub socket, session-switch on a PTY daemon socket — and a daemon that
+/// ignores tag 11 behaves exactly as the pre-rebase fork did, so moving it
+/// would break the deployed hub wire to fix nothing.
+pub const watch_tag: ipc.Tag = @enumFromInt(11);
 
 pub const default_queue_max: usize = 256;
 pub const hub_dir_name = "watch";

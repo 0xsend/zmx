@@ -47,6 +47,11 @@ pub const DaemonLoopFn = *const fn (*Daemon, i32, i32) anyerror!void;
 /// Embedders use this to wire their own log system into the child.
 pub const LogReInitFn = *const fn (std.mem.Allocator, []const u8, []const u8) anyerror!void;
 
+/// Optional hook called once at daemon teardown with the PTY child's raw
+/// `waitpid` status. Embedders use it to record the shell's death; upstream
+/// zmx sets none. See `Daemon.on_child_reaped` for the ordering contract.
+pub const ChildReapedFn = *const fn (*Daemon, u32) void;
+
 const LogReInitArguments = struct {
     log_dir: []const u8,
     session_name: []const u8,
@@ -704,6 +709,23 @@ pub const Daemon = struct {
     // path call a garbage pointer on a socket-driven message rather than fail.
     loop_fn: ?DaemonLoopFn = null,
     log_reinit_fn: ?LogReInitFn = null,
+    /// Cleared by an embedder whose backing must outlive daemon teardown as a
+    /// *cold* shell: the listen socket is left in place so a later client
+    /// probe reads `ConnectionRefused` (dead daemon, shell recoverable) rather
+    /// than `ENOENT` (never existed). Defaults to upstream's unconditional
+    /// unlink, so an embedder that ignores this field sees no change.
+    unlink_socket_on_teardown: bool = true,
+    /// Optional observer for the PTY child's wait status, invoked once during
+    /// teardown immediately after `waitpid`.
+    ///
+    /// Ordering note, load-bearing: `deinit` has already run by then. It
+    /// releases `clients`, `labels`, `pty_write_buf`, and `socket_path`, so a
+    /// hook must touch none of those. `alloc`, `cfg`, `pid`, and
+    /// `session_name` are untouched by `deinit` and remain valid.
+    ///
+    /// The status is the raw `waitpid` value rather than a decoded exit code
+    /// so this seam stays free of any type an embedder owns.
+    on_child_reaped: ?ChildReapedFn = null,
     created_at: u64, // unix timestamp (ns)
     is_task_mode: bool = false, // flag for when session is run as a task
     task_exit_code: ?u8 = null, // null = running or n/a, set when task completes
@@ -1047,14 +1069,17 @@ pub const Daemon = struct {
                     // for the same name issued in that window will hang waiting
                     // for a connect.
                     lib_posix.close(server_sock_fd);
-                    std.log.info("deleting socket file session={s}", .{self.session_name});
-                    dir.deleteFile(self.io, self.session_name) catch |err| {
-                        std.log.warn("failed to delete socket file err={s}", .{@errorName(err)});
-                    };
+                    if (self.unlink_socket_on_teardown) {
+                        std.log.info("deleting socket file session={s}", .{self.session_name});
+                        dir.deleteFile(self.io, self.session_name) catch |err| {
+                            std.log.warn("failed to delete socket file err={s}", .{@errorName(err)});
+                        };
+                    }
                     self.handleKill();
                     self.deinit();
                     lib_posix.close(pty_fd);
-                    _ = lib_posix.waitpid(self.pid, 0);
+                    const reaped = lib_posix.waitpid(self.pid, 0);
+                    if (self.on_child_reaped) |on_reaped| on_reaped(self, reaped.status);
                 }
 
                 try loop_fn(self, server_sock_fd, pty_fd);

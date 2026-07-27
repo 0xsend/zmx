@@ -58,10 +58,12 @@ pub fn getTerminalSize(fd: i32) Resize {
 
 pub const MAX_CMD_LEN = 256;
 pub const MAX_CWD_LEN = 256;
+pub const MAX_TITLE_LEN = 256;
 
 /// Frozen wire shape. Do NOT add fields! New stats go in new `Tag` values
 /// so old daemons (whose `_` arm ignores unknown tags) stay reachable.
-/// Changing `@sizeOf(Info)` breaks `zmx list` against running daemons.
+/// Changing `@sizeOf(Info)` breaks probes against running daemons — keep
+/// `decodeInfoPayload` dual-size when the current shape must shrink.
 pub const Info = extern struct {
     clients_len: u64,
     pid: i32,
@@ -73,6 +75,52 @@ pub const Info = extern struct {
     task_ended_at: u64,
     task_exit_code: u8,
 };
+
+/// Pre-title-removal wire shape still spoken by long-lived `attach
+/// --release-token` daemons that survive a client upgrade (title now lives
+/// only in sox's sidecar). Decode drops the title; never reintroduce it on
+/// the current `Info` shape.
+pub const InfoWithTitle = extern struct {
+    clients_len: u64,
+    pid: i32,
+    cmd_len: u16,
+    cwd_len: u16,
+    cmd: [MAX_CMD_LEN]u8,
+    cwd: [MAX_CWD_LEN]u8,
+    created_at: u64,
+    task_ended_at: u64,
+    task_exit_code: u8,
+    title_len: u16,
+    title: [MAX_TITLE_LEN]u8,
+};
+
+/// Accept current and pre-title-removal Info payloads. Returns null for any
+/// other length so callers can map that to Malformed / InfoSizeMismatch.
+pub fn decodeInfoPayload(payload: []const u8) ?Info {
+    if (payload.len == @sizeOf(Info)) {
+        return std.mem.bytesToValue(Info, payload[0..@sizeOf(Info)]);
+    }
+    // Per-shell attach servers intentionally outlive the control-plane binary.
+    // After title left the wire shape, exact-size-only parsing made every
+    // pre-upgrade backing report SocketProbeMalformed on restore. Accept the
+    // 808-byte form and strip the title; removable once long-lived attach
+    // processes have rolled past the title-removal release.
+    if (payload.len == @sizeOf(InfoWithTitle)) {
+        const titled = std.mem.bytesToValue(InfoWithTitle, payload[0..@sizeOf(InfoWithTitle)]);
+        return .{
+            .clients_len = titled.clients_len,
+            .pid = titled.pid,
+            .cmd_len = titled.cmd_len,
+            .cwd_len = titled.cwd_len,
+            .cmd = titled.cmd,
+            .cwd = titled.cwd,
+            .created_at = titled.created_at,
+            .task_ended_at = titled.task_ended_at,
+            .task_exit_code = titled.task_exit_code,
+        };
+    }
+    return null;
+}
 
 pub fn expectedLength(data: []const u8) ?usize {
     if (data.len < @sizeOf(Header)) return null;
@@ -357,9 +405,7 @@ fn readInfoWithin(alloc: std.mem.Allocator, fd: i32, deadline: *Deadline) Deadli
         // frames and a readable HUP must not discard a complete Info frame.
         while (buffer.next()) |message| {
             if (message.header.tag != .Info) continue;
-            // Exact size only — the dual-size legacy arm was title skew and is gone.
-            if (message.payload.len != @sizeOf(Info)) return error.Malformed;
-            return std.mem.bytesToValue(Info, message.payload[0..@sizeOf(Info)]);
+            return decodeInfoPayload(message.payload) orelse return error.Malformed;
         }
         const events = try waitReady(fd, posix.POLL.IN, deadline);
         if (events & posix.POLL.ERR != 0) return error.Transport;
@@ -445,8 +491,7 @@ pub fn probeSession(
     while (true) {
         if (sb.next()) |msg| {
             if (msg.header.tag == .Info) {
-                if (msg.payload.len != @sizeOf(Info)) return error.InfoSizeMismatch;
-                info_result = std.mem.bytesToValue(Info, msg.payload[0..@sizeOf(Info)]);
+                info_result = decodeInfoPayload(msg.payload) orelse return error.InfoSizeMismatch;
             }
             if (msg.header.tag == .LabelData) {
                 labels = alloc.dupe(u8, msg.payload) catch null;
@@ -483,8 +528,69 @@ pub fn probeSession(
 //  Need to remove one? → don't. Reserve the integer, stop sending it.
 test "Info wire size is frozen" {
     try std.testing.expectEqual(@as(usize, 552), @sizeOf(Info));
+    // Pre-title-removal daemons still answer with this size on upgrade skew.
+    try std.testing.expectEqual(@as(usize, 808), @sizeOf(InfoWithTitle));
     // packed struct{u8,u32} backs to u40 → @sizeOf rounds to 8, not 5.
     try std.testing.expectEqual(@as(usize, 8), @sizeOf(Header));
+}
+
+test "decodeInfoPayload accepts current and pre-title-removal layouts" {
+    var info = Info{
+        .clients_len = 2,
+        .pid = 42,
+        .cmd_len = 4,
+        .cwd_len = 5,
+        .cmd = [_]u8{0} ** MAX_CMD_LEN,
+        .cwd = [_]u8{0} ** MAX_CWD_LEN,
+        .created_at = 123,
+        .task_ended_at = 456,
+        .task_exit_code = 7,
+    };
+    @memcpy(info.cmd[0..info.cmd_len], "echo");
+    @memcpy(info.cwd[0..info.cwd_len], "/work");
+
+    const decoded = decodeInfoPayload(std.mem.asBytes(&info)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(info.clients_len, decoded.clients_len);
+    try std.testing.expectEqual(info.pid, decoded.pid);
+    try std.testing.expectEqual(info.cmd_len, decoded.cmd_len);
+    try std.testing.expectEqual(info.cwd_len, decoded.cwd_len);
+    try std.testing.expectEqual(info.created_at, decoded.created_at);
+    try std.testing.expectEqual(info.task_ended_at, decoded.task_ended_at);
+    try std.testing.expectEqual(info.task_exit_code, decoded.task_exit_code);
+    try std.testing.expectEqualStrings(info.cmd[0..info.cmd_len], decoded.cmd[0..decoded.cmd_len]);
+    try std.testing.expectEqualStrings(info.cwd[0..info.cwd_len], decoded.cwd[0..decoded.cwd_len]);
+
+    const title = "dev window";
+    var titled = InfoWithTitle{
+        .clients_len = 3,
+        .pid = 99,
+        .cmd_len = 3,
+        .cwd_len = 4,
+        .cmd = [_]u8{0} ** MAX_CMD_LEN,
+        .cwd = [_]u8{0} ** MAX_CWD_LEN,
+        .created_at = 321,
+        .task_ended_at = 654,
+        .task_exit_code = 8,
+        .title_len = @intCast(title.len),
+        .title = [_]u8{0} ** MAX_TITLE_LEN,
+    };
+    @memcpy(titled.cmd[0..titled.cmd_len], "top");
+    @memcpy(titled.cwd[0..titled.cwd_len], "/tmp");
+    @memcpy(titled.title[0..titled.title_len], title);
+
+    const decoded_titled = decodeInfoPayload(std.mem.asBytes(&titled)) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(titled.clients_len, decoded_titled.clients_len);
+    try std.testing.expectEqual(titled.pid, decoded_titled.pid);
+    try std.testing.expectEqual(titled.cmd_len, decoded_titled.cmd_len);
+    try std.testing.expectEqual(titled.cwd_len, decoded_titled.cwd_len);
+    try std.testing.expectEqual(titled.created_at, decoded_titled.created_at);
+    try std.testing.expectEqual(titled.task_ended_at, decoded_titled.task_ended_at);
+    try std.testing.expectEqual(titled.task_exit_code, decoded_titled.task_exit_code);
+    try std.testing.expectEqualStrings(titled.cmd[0..titled.cmd_len], decoded_titled.cmd[0..decoded_titled.cmd_len]);
+    try std.testing.expectEqualStrings(titled.cwd[0..titled.cwd_len], decoded_titled.cwd[0..decoded_titled.cwd_len]);
+
+    try std.testing.expect(decodeInfoPayload(std.mem.asBytes(&info)[0 .. @sizeOf(Info) - 1]) == null);
+    try std.testing.expect(decodeInfoPayload(std.mem.asBytes(&titled)[0 .. @sizeOf(InfoWithTitle) - 1]) == null);
 }
 
 test "Tag wire values are frozen" {
@@ -902,6 +1008,57 @@ test "probeSessionWithin does not remove the socket file" {
     try std.Io.Dir.accessAbsolute(io, refused_path, .{});
 }
 
+test "probeSessionWithin accepts pre-title-removal Info payload (upgrade skew)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const path = try testSocketPath(alloc, io, &tmp, "titled.sock");
+    defer alloc.free(path);
+    const listener = try socket.createSocket(path);
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+
+    const Server = struct {
+        fd: posix.fd_t,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.err = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            defer lib_posix.close(self.fd);
+            var poll_fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&poll_fds, 2_000) == 0) return error.Timeout;
+            const client = try lib_posix.accept(self.fd, null, null, posix.SOCK.CLOEXEC);
+            defer lib_posix.close(client);
+            var drain: [64]u8 = undefined;
+            _ = posix.read(client, &drain) catch {};
+            var titled = std.mem.zeroes(InfoWithTitle);
+            titled.pid = 77;
+            titled.clients_len = 1;
+            titled.title_len = 5;
+            @memcpy(titled.title[0..5], "shell");
+            const header = Header{ .tag = .Info, .len = @intCast(@sizeOf(InfoWithTitle)) };
+            _ = try lib_posix.write(client, std.mem.asBytes(&header));
+            _ = try lib_posix.write(client, std.mem.asBytes(&titled));
+        }
+    };
+    var server = Server{ .fd = listener };
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    {
+        const probe = try probeSessionWithin(alloc, io, path, 1_000);
+        defer lib_posix.close(probe.fd);
+        try std.testing.expectEqual(@as(i32, 77), probe.info.pid);
+        try std.testing.expectEqual(@as(u64, 1), probe.info.clients_len);
+    }
+    thread.join();
+    try std.testing.expect(server.err == null);
+}
+
 test "probeSessionWithin rejects short or oversized Info payload as Malformed" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -931,7 +1088,7 @@ test "probeSessionWithin rejects short or oversized Info payload as Malformed" {
             defer lib_posix.close(client);
             var drain: [64]u8 = undefined;
             _ = posix.read(client, &drain) catch {};
-            // Complete framed message whose payload length is not @sizeOf(Info).
+            // Complete framed message whose payload length is not a known Info size.
             const header = Header{ .tag = .Info, .len = 10 };
             _ = try lib_posix.write(client, std.mem.asBytes(&header));
             _ = try lib_posix.write(client, "shortpayld");
@@ -969,6 +1126,7 @@ test "probeSessionWithin rejects short or oversized Info payload as Malformed" {
             defer lib_posix.close(client);
             var drain: [64]u8 = undefined;
             _ = posix.read(client, &drain) catch {};
+            // Neither current (552) nor pre-title (808) — still Malformed.
             var fat: [@sizeOf(Info) + 8]u8 = undefined;
             @memset(&fat, 0xAB);
             const header = Header{ .tag = .Info, .len = @intCast(fat.len) };

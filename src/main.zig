@@ -2811,7 +2811,7 @@ const ClientResult = struct {
 /// clientLoop sends ipc commands to its corresponding daemon.  It uses poll() as its non-blocking
 /// mechanism. It will send stdin to the daemon and receive stdout from the daemon.
 fn clientLoop(client_sock_fd: i32) !ClientResult {
-    std.log.info("client loop fd={d}", .{client_sock_fd});
+    std.log.debug("client loop fd={d}", .{client_sock_fd});
     // use c_allocator to avoid "reached unreachable code" panic in DebugAllocator when forking
     const alloc = std.heap.c_allocator;
     defer lib_posix.close(client_sock_fd);

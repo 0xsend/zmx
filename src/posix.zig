@@ -169,6 +169,13 @@ pub fn close(fd: fd_t) void {
     // }
 }
 
+/// Best-effort close that tolerates EBADF. Use after fork when scanning a
+/// numeric FD range where most slots are unopened — `close` / Threaded.closeFd
+/// may treat EBADF as programmer error, while a scan must ignore empty slots.
+pub fn closeBestEffort(fd: fd_t) void {
+    _ = std.c.close(fd);
+}
+
 const ConnectError = error{
     /// For UNIX domain sockets, which are identified by pathname: Write permission is denied on  the  socket
     /// file,  or  search  permission  is  denied  for  one of the directories in the path prefix.
@@ -665,6 +672,14 @@ pub fn write(fd: fd_t, bytes: []const u8) WriteError!usize {
             else => |err| return unexpectedErrno(err),
         }
     }
+}
+
+/// Async-signal-safe write for signal handlers. No EINTR retry, no error
+/// mapping — handlers must only call async-signal-safe libc and typically
+/// save/restore errno around the call. Returns the raw libc return value.
+pub fn writeSignalSafe(fd: fd_t, bytes: []const u8) isize {
+    if (bytes.len == 0) return 0;
+    return std.c.write(fd, bytes.ptr, bytes.len);
 }
 
 pub const ReadError = error{

@@ -1031,7 +1031,8 @@ pub const Daemon = struct {
                     var fd: i32 = 3;
                     while (fd < 64) : (fd += 1) {
                         if (fd == server_sock_fd or fd == dir_fd) continue;
-                        _ = std.c.close(fd);
+                        // Best-effort: most slots are unopened; EBADF is fine.
+                        lib_posix.closeBestEffort(fd);
                     }
                 }
 
@@ -3289,7 +3290,8 @@ fn daemonLoop(daemon: *Daemon, server_sock_fd: i32, pty_fd: i32) !void {
 
 fn wakeSignalPipe(_: posix.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     const saved = std.c._errno().*;
-    _ = std.c.write(sig_pipe[1], "x", 1);
+    // Signal-safe path only: no EINTR retry / error mapping (see writeSignalSafe).
+    _ = lib_posix.writeSignalSafe(sig_pipe[1], "x");
     std.c._errno().* = saved;
 }
 

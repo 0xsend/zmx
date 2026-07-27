@@ -1094,14 +1094,22 @@ pub const Daemon = struct {
         return .{ .created = false, .is_daemon = false };
     }
 
-    const PTY_WRITE_BUF_MAX = 256 * 1024;
+    /// Public so an embedder running its own daemon loop can apply the same
+    /// headroom gate before queueing unsolicited replies, exactly as this
+    /// file's own `daemonLoop` does for device-attribute responses.
+    pub const PTY_WRITE_BUF_MAX = 256 * 1024;
 
+    /// Public so an embedder running its own daemon loop can deliver client
+    /// input without going through `handleInput`, whose leader election calls
+    /// `util.isUserInput` and therefore drags in ghostty-vt — a dependency the
+    /// library module deliberately does not carry.
+    ///
     /// Queue bytes for the PTY's stdin. Flushed by daemonLoop on POLLOUT.
     /// Drops the payload if the buffer is over cap -- same failure mode as
     /// the old direct-write ptyWrite (drop on EAGAIN), just at a 64x higher
     /// threshold. Capping avoids OOM when the shell stops reading; dropping
     /// new (not old) bytes avoids tearing a partially-accepted sequence.
-    fn queuePtyInput(self: *Daemon, data: []const u8) void {
+    pub fn queuePtyInput(self: *Daemon, data: []const u8) void {
         if (data.len == 0) return;
         if (self.pty_write_buf.items.len + data.len > PTY_WRITE_BUF_MAX) {
             std.log.warn(

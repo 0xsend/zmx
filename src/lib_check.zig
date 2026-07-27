@@ -34,8 +34,6 @@ comptime {
     _ = &lib.attachExisting;
     _ = &lib.attachExistingInteractive;
     _ = &lib.resizePty;
-    _ = &lib.setupSigtermHandler;
-    _ = &lib.checkSigterm;
 
     // U4's deadline-bounded no-reap surface. Without these the oracle
     // silently stops covering the newest exports.

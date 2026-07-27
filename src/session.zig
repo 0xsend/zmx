@@ -22,14 +22,9 @@ const main = @import("main.zig");
 // ---------------------------------------------------------------------------
 
 var sigwinch_received: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
-var sigterm_received: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 fn handleSigwinch(_: posix.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     sigwinch_received.store(true, .release);
-}
-
-fn handleSigterm(_: posix.SIG, _: *const posix.siginfo_t, _: ?*anyopaque) callconv(.c) void {
-    sigterm_received.store(true, .release);
 }
 
 // Note: Zig's std.posix.poll() retries on EINTR internally, so SIGWINCH
@@ -52,25 +47,13 @@ pub fn setupSigwinchHandler() void {
     posix.sigaction(posix.SIG.WINCH, &act, null);
 }
 
-// Upstream installs a SIG.TERM wake handler at `daemonLoop` (main.zig:2967).
-// That is not reachable here: an embedder supplies its own loop through
-// `DaemonLoopFn`, so upstream's `daemonLoop` never runs in its process and
-// this flag handler is the only SIG.TERM disposition. The callback seam is
-// what makes that true — if an embedder ever runs upstream's daemon loop
-// directly, this handler loses the race and its SIGTERM is never observed.
-pub fn setupSigtermHandler() void {
-    const act: posix.Sigaction = .{
-        .handler = .{ .sigaction = handleSigterm },
-        .mask = posix.sigemptyset(),
-        .flags = posix.SA.SIGINFO,
-    };
-    posix.sigaction(posix.SIG.TERM, &act, null);
-}
-
-/// Check and clear the SIGTERM flag. Returns true if SIGTERM was received.
-pub fn checkSigterm() bool {
-    return sigterm_received.swap(false, .acq_rel);
-}
+// A SIG.TERM flag handler used to live here and is deliberately gone. A flag
+// alone cannot wake a blocked `poll` -- Zig's `std.posix.poll` restarts on
+// EINTR, exactly as the SIGWINCH note above says -- so an embedder whose loop
+// polls without a timeout would never observe it and would never reach its
+// teardown. Sox now installs its own SIGTERM handler that writes the same
+// self-pipe it already uses for SIGCHLD. Re-adding a flag-only helper here
+// would hand the next embedder that same silent defect.
 
 /// Check and clear the SIGWINCH flag. Returns true if SIGWINCH was received.
 pub fn checkSigwinch() bool {
@@ -164,21 +147,4 @@ test "attachExisting maps a refused socket to SessionRefused" {
     lib_posix.close(fd);
 
     try std.testing.expectError(error.SessionRefused, attachExisting(socket_path));
-}
-
-test "checkSigterm swap clears flag" {
-    // Ensure a clean slate from any previous signal state.
-    _ = sigterm_received.swap(false, .acq_rel);
-
-    // Tests share one process, so leaving this handler installed would let a
-    // later test's SIGTERM set our flag (or lose its own default disposition).
-    var prev: posix.Sigaction = undefined;
-    posix.sigaction(posix.SIG.TERM, null, &prev);
-    defer posix.sigaction(posix.SIG.TERM, &prev, null);
-
-    setupSigtermHandler();
-    try posix.kill(lib_posix.getpid(), posix.SIG.TERM);
-
-    try std.testing.expect(checkSigterm());
-    try std.testing.expect(!checkSigterm());
 }

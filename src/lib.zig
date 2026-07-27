@@ -27,8 +27,6 @@ pub const AttachExistingError = session.AttachExistingError;
 pub const attachExisting = session.attachExisting;
 pub const attachExistingInteractive = session.attachExistingInteractive;
 pub const resizePty = session.resizePty;
-pub const setupSigtermHandler = session.setupSigtermHandler;
-pub const checkSigterm = session.checkSigterm;
 // setupSigwinchHandler / checkSigwinch are deliberately NOT re-exported. No sox
 // call site consumes them, and the SIGWINCH flag handler is silently replaced
 // by `clientLoop`'s wake handler on any interactive attach — so exporting it

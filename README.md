@@ -1,3 +1,40 @@
+> ## Fork note
+>
+> This branch is a fork of **[neurosnap/zmx](https://github.com/neurosnap/zmx)** carrying the
+> seams that let zmx be *embedded as a Zig module* rather than driven as a CLI. It exists to
+> support [libzmx discussion #127](https://github.com/neurosnap/zmx/issues/127).
+>
+> **`main` mirrors upstream. [`sox-seams`](https://github.com/0xsend/zmx/compare/main...sox-seams) is the delta.**
+>
+> The embedding needed five hook points, ~130 lines of public surface (`src/lib.zig`):
+>
+> 1. a module rooted at `lib.zig` that links **without `ghostty-vt`** — `daemonLoop` →
+>    `util.isUserInput` → `Parser`, and an embedder already has its own emulator
+> 2. `loop_fn` threaded through `ensureSession` / `attach` / `run`
+> 3. `on_child_reaped` — raw `waitpid` status, fired in the teardown `defer`. Not reachable
+>    from `loop_fn`; the reap happens after the loop returns
+> 4. `unlink_socket_on_teardown: bool = true` — off, a later probe reads `ECONNREFUSED`
+>    ("was here, now gone") instead of `ENOENT` ("never existed")
+> 5. `queuePtyInput` and `PTY_WRITE_BUF_MAX` made public
+>
+> All five default to upstream's exact behaviour. The branch also adds deadline-bounded,
+> **non-reaping** probe/kill primitives (`ipc.probeSessionWithin`, `ipc.killSessionWithin`,
+> `lib.listSessionSockets`), because `util.listSessions` unlinks on `ConnectionRefused` —
+> correct for a CLI, fatal for a supervisor that needs the refusal as evidence.
+>
+> The consumer is Sox, a Ghostty fork doing durable remote shells: a per-shell zmx daemon on
+> the host, a surface attaching over SSH, and a supervisor keeping an honest belief about
+> every session across app restarts, partitions, and host reboots.
+>
+> ### Caveats
+>
+> - Based on upstream `4232d74` (the Zig 0.16 port, 2026-07-25). Upstream has moved on and
+>   this branch is **not** rebased onto current `main`. Notably upstream's
+>   `refactor: use posix.zig for all posix fns` overlaps the seam work here.
+> - Verified under Zig 0.16: `zig build` and `zig build test` green (95/95).
+> - Reference and a basis for upstream PRs, **not** a supported release. No stability
+>   promise; this history may be rebased.
+
 <h1>
 <p align="center">
   <img src="./logo.png" alt="Logo" width="128">
